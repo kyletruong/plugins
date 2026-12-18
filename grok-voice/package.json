@@ -1,0 +1,8 @@
+{
+  "name": "grok-voice-relay-tests",
+  "private": true,
+  "description": "Tests for the Grok Voice streaming relay samples",
+  "devDependencies": {
+    "ws": "8.23.3"
+  }
+}
