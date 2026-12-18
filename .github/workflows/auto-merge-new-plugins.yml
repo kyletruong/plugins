@@ -1,8 +1,8 @@
 name: Auto-merge new plugins
 
 # Merges a pull request without a human reviewer when all of these hold for its head commit:
-#   - it only adds one new third_party/<name>/ folder, its marketplace.json entry, and its README row
-#     (scripts/check-new-plugin-pr.mjs)
+#   - merging it into main only adds one new third_party/<name>/ folder, its marketplace.json entry, and its README
+#     row, and it has a single merge base with main (scripts/check-new-plugin-pr.mjs)
 #   - the Validate plugins workflow passed
 #   - the review bot posted a green plugin-review/tests commit status from an account in PLUGIN_REVIEW_BOT_LOGINS
 # Anything else is left for a person. See "Auto-merging new third-party plugins" in README.md.
@@ -147,8 +147,10 @@ jobs:
             echo "- Diff: the pull request head moved while this ran" | tee -a "$RUNNER_TEMP/summary.txt"
             exit 0
           fi
+          base=$(git rev-parse HEAD)
+          echo "base=$base" >> "$GITHUB_OUTPUT"
           code=0
-          node scripts/check-new-plugin-pr.mjs HEAD "$SHA" > diff.txt || code=$?
+          node scripts/check-new-plugin-pr.mjs "$base" "$SHA" > diff.txt || code=$?
           cat diff.txt
           { echo "- Diff:"; cat diff.txt; } >> "$RUNNER_TEMP/summary.txt"
           # Exit 1 means "not eligible". Anything else is a crash and should fail the job.
@@ -163,9 +165,18 @@ jobs:
         env:
           PR_NUMBER: ${{ steps.pr.outputs.number }}
           SHA: ${{ steps.pr.outputs.sha }}
+          BASE: ${{ steps.diff.outputs.base }}
         run: |
-          # Passing sha makes GitHub refuse the merge if anything was pushed after these checks ran.
-          gh api -X PUT "repos/$REPO/pulls/$PR_NUMBER/merge" -f sha="$SHA" -f merge_method=merge
+          # The diff check looked at the result of merging into $BASE. If main moved, that result no longer describes
+          # what would land, so leave it for the next run.
+          main=$(gh api "repos/$REPO/git/ref/heads/main" --jq .object.sha)
+          if [ "$main" != "$BASE" ]; then
+            echo "main moved from $BASE to $main after the diff check. Not merging." | tee -a "$RUNNER_TEMP/summary.txt"
+            exit 0
+          fi
+          # Passing sha makes GitHub refuse the merge if anything was pushed after these checks ran. Squashing lands
+          # the checked merge result as one commit, so the pull request's own commits never become ancestors of main.
+          gh api -X PUT "repos/$REPO/pulls/$PR_NUMBER/merge" -f sha="$SHA" -f merge_method=squash
           echo "Merged #$PR_NUMBER at $SHA." | tee -a "$RUNNER_TEMP/summary.txt"
 
       - name: Write the job summary

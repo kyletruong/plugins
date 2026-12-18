@@ -6,7 +6,8 @@
 //   node scripts/check-new-plugin-pr.mjs <base> <head>
 //
 // <base> is the current tip of main and <head> is the pull request's head commit; both must be in the local clone.
-// The script reads git objects only. It never checks out or runs anything from <head>, so it is safe to run from a
+// The script checks the tree that merging <head> into <base> produces, compared with <base>, because that is what lands
+// on main. It reads git objects only. It never checks out or runs anything from <head>, so it is safe to run from a
 // pull_request_target or workflow_run job. It prints the plugin name and exits 0 when the pull request qualifies,
 // and prints every reason and exits 1 when it doesn't.
 
@@ -61,6 +62,15 @@ function changes(cwd, from, to) {
   return result;
 }
 
+// The tree that merging <head> into <base> produces, or undefined when the merge has conflicts.
+function mergeResult(cwd, base, head) {
+  try {
+    return git(cwd, ["merge-tree", "--write-tree", "--no-messages", base, head]).split("\n")[0].trim();
+  } catch {
+    return undefined;
+  }
+}
+
 function deletedLines(cwd, from, to, path) {
   const [, deleted] = git(cwd, ["diff", "--numstat", from, to, "--", path]).split("\t");
   return Number(deleted ?? 0);
@@ -76,11 +86,10 @@ function escapeRegExp(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function checkMarketplace({ cwd, base, mergeBase, head, name, problems }) {
-  const before = readJSON(cwd, mergeBase, MARKETPLACE, problems);
-  const after = readJSON(cwd, head, MARKETPLACE, problems);
-  const current = readJSON(cwd, base, MARKETPLACE, problems);
-  if (!before || !after || !current) return undefined;
+function checkMarketplace({ cwd, base, merged, name, problems }) {
+  const before = readJSON(cwd, base, MARKETPLACE, problems);
+  const after = readJSON(cwd, merged, MARKETPLACE, problems);
+  if (!before || !after) return undefined;
 
   const { plugins: beforePlugins = [], ...beforeRest } = before;
   const { plugins: afterPlugins = [], ...afterRest } = after;
@@ -99,7 +108,7 @@ function checkMarketplace({ cwd, base, mergeBase, head, name, problems }) {
     return undefined;
   }
   // Appending an entry turns the previous closing "}" into "},". Anything more is reformatting or an edit.
-  if (deletedLines(cwd, mergeBase, head, MARKETPLACE) > 1) {
+  if (deletedLines(cwd, base, merged, MARKETPLACE) > 1) {
     problems.push(`${MARKETPLACE}: rewrites existing lines instead of only adding the new entry`);
   }
 
@@ -115,15 +124,15 @@ function checkMarketplace({ cwd, base, mergeBase, head, name, problems }) {
   if (entry.source !== `third_party/${name}`) {
     problems.push(`${MARKETPLACE}: the new entry's source "${entry.source}" is not "third_party/${name}"`);
   }
-  if ((current.plugins ?? []).some((plugin) => plugin?.name === name)) {
+  if (beforePlugins.some((plugin) => plugin?.name === name)) {
     problems.push(`${MARKETPLACE}: main already lists a plugin named "${name}"`);
   }
   return entry;
 }
 
-function checkReadme({ cwd, mergeBase, head, name, description, problems }) {
-  const before = readFile(cwd, mergeBase, README).split("\n");
-  const after = readFile(cwd, head, README).split("\n");
+function checkReadme({ cwd, base, merged, name, description, problems }) {
+  const before = readFile(cwd, base, README).split("\n");
+  const after = readFile(cwd, merged, README).split("\n");
   let index = 0;
   while (index < before.length && before[index] === after[index]) index++;
   if (after.length !== before.length + 1 || !isDeepStrictEqual(after.slice(index + 1), before.slice(index))) {
@@ -155,14 +164,14 @@ function serverMaps(config) {
   return servers !== null && typeof servers === "object" && !Array.isArray(servers) ? [servers] : [];
 }
 
-function checkManifest({ cwd, head, name, added, problems }) {
+function checkManifest({ cwd, merged, name, added, problems }) {
   const root = `third_party/${name}`;
   const manifestPath = `${root}/.cursor-plugin/plugin.json`;
   if (!added.has(manifestPath)) {
     problems.push(`${root}: missing .cursor-plugin/plugin.json`);
     return;
   }
-  const manifest = readJSON(cwd, head, manifestPath, problems);
+  const manifest = readJSON(cwd, merged, manifestPath, problems);
   if (!manifest) return;
   if (manifest.name !== name) problems.push(`${manifestPath}: name "${manifest.name}" is not "${name}"`);
   for (const key of BLOCKED_MANIFEST_KEYS) {
@@ -184,7 +193,7 @@ function checkManifest({ cwd, head, name, added, problems }) {
       problems.push(`${manifestPath}: "mcpServers" points at ${path}, which this pull request doesn't add`);
       continue;
     }
-    configs.push(readJSON(cwd, head, path, problems));
+    configs.push(readJSON(cwd, merged, path, problems));
   }
   const inline = Array.isArray(manifest.mcpServers) ? manifest.mcpServers : [manifest.mcpServers];
   configs.push(...inline.filter((item) => item !== null && typeof item === "object"));
@@ -207,18 +216,35 @@ function checkManifest({ cwd, head, name, added, problems }) {
 
 export function checkNewPluginPr({ cwd = process.cwd(), base, head }) {
   const problems = [];
-  let mergeBase;
+  let mergeBases;
   try {
-    mergeBase = git(cwd, ["merge-base", base, head]).trim();
+    mergeBases = git(cwd, ["merge-base", "--all", base, head]).split("\n").filter(Boolean);
   } catch {
-    return { problems: [`no merge base between ${base} and ${head}`] };
+    mergeBases = [];
+  }
+  if (mergeBases.length === 0) return { problems: [`no merge base between ${base} and ${head}`] };
+  // With more than one merge base, git first merges the bases into a virtual one, so a diff against any single base
+  // doesn't show what the merge lands. A person reviews these.
+  if (mergeBases.length > 1) {
+    return { problems: [`${head} has ${mergeBases.length} merge bases with ${base}; only a single merge base is allowed`] };
+  }
+  const [mergeBase] = mergeBases;
+  const merged = mergeResult(cwd, base, head);
+  if (!merged) return { problems: [`${head} does not merge cleanly into ${base}`] };
+
+  const landed = changes(cwd, base, merged);
+  const landedPaths = new Set(landed.map(({ path }) => path));
+  for (const { path } of changes(cwd, mergeBase, head)) {
+    if (!landedPaths.has(path)) {
+      problems.push(`${path}: changed by the pull request but not by the merge into ${base}`);
+    }
   }
 
   const added = new Set();
   const names = new Set();
   let marketplaceChanged = false;
   let readmeChanged = false;
-  for (const { oldMode, newMode, status, path } of changes(cwd, mergeBase, head)) {
+  for (const { oldMode, newMode, status, path } of landed) {
     if (path === MARKETPLACE || path === README) {
       if (status !== "M" || oldMode !== "100644" || newMode !== "100644") {
         problems.push(`${path}: must be modified in place, not added, deleted, or changed in mode`);
@@ -259,7 +285,7 @@ export function checkNewPluginPr({ cwd = process.cwd(), base, head }) {
     problems.push(`third_party/${name}: already exists on main`);
   }
 
-  const context = { cwd, base, mergeBase, head, name, added, problems };
+  const context = { cwd, base, merged, name, added, problems };
   checkManifest(context);
   if (marketplaceChanged) {
     const entry = checkMarketplace(context);
