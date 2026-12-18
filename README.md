@@ -387,14 +387,15 @@ plugins/
 
 The [Auto-merge new plugins](.github/workflows/auto-merge-new-plugins.yml) workflow merges a pull request without a human reviewer when all of these are true for its head commit:
 
-- It only adds files inside one new `third_party/<name>/` folder, adds that plugin's entry to `.cursor-plugin/marketplace.json`, and adds its row to the table above. It doesn't edit or remove anything, and it doesn't touch any other plugin, workflow, or file.
+- Merging it into main only adds files inside one new `third_party/<name>/` folder, adds that plugin's entry to `.cursor-plugin/marketplace.json`, and adds its row to the table above. It doesn't edit or remove anything, and it doesn't touch any other plugin, workflow, or file. The check looks at the tree the merge would produce, not only the pull request's own commits.
+- The head commit has exactly one merge base with main and merges into it without conflicts.
 - The new folder holds only `.cursor-plugin/plugin.json`, `mcp.json`, `README.md`, `CHANGELOG.md`, `LICENSE`, and images in `assets/`. No symlinks or executable files.
 - The plugin has no skills, rules, hooks, commands, or agents, and every MCP server is a fixed `https://` URL rather than a local command.
 - The README row's description matches the marketplace entry.
 - The [Validate plugins](.github/workflows/validate-plugins.yml) workflow passed.
 - The review bot posted a `success` commit status with the context `plugin-review/tests`, and that is the newest status with that context.
 
-Everything else, including drafts, waits for a person. [`scripts/check-new-plugin-pr.mjs`](scripts/check-new-plugin-pr.mjs) does the diff check, and you can run it locally with `node scripts/check-new-plugin-pr.mjs origin/main <head>`.
+Everything else, including drafts, waits for a person. [`scripts/check-new-plugin-pr.mjs`](scripts/check-new-plugin-pr.mjs) does the diff check, and you can run it locally with `node scripts/check-new-plugin-pr.mjs origin/main <head>`. The workflow squash-merges, and only if main is still at the commit the check used.
 
 ### Posting the review status
 
