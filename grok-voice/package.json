@@ -1,0 +1,11 @@
+{
+  "name": "grok-voice-relay-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test streaming-relay-auth.test.mjs"
+  },
+  "dependencies": {
+    "ws": "8.23.3"
+  }
+}
