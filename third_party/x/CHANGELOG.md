@@ -2,6 +2,11 @@
 
 All notable changes to this plugin will be documented here.
 
+## 2.11.4 — Only use the X Chat helper from the home directory
+
+- The X Chat helper setup no longer reuses an `xchat-lite` folder in the working directory; it uses `~/xchat-lite` or clones the official helper.
+- Setup pulls or checks out updates only when the clone's `origin` is exactly the official helper URL, instead of any URL that contains its name.
+
 ## 2.11.3 — media scope
 
 - Switched OAuth 2.0 scope request from `media.write` to `media`.

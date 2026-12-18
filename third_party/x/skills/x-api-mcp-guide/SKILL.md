@@ -96,8 +96,6 @@ XCHAT_REPO="https://github.com/xdevplatform/xchat-grokbot-helper.git"
 fresh=0
 if [ -f "$HOME/xchat-lite/xchat_lite.py" ] || [ -e "$HOME/xchat-lite/.git" ]; then
   XCHAT_ROOT="$HOME/xchat-lite"
-elif [ -f "./xchat-lite/xchat_lite.py" ] || [ -e "./xchat-lite/.git" ]; then
-  XCHAT_ROOT="$(pwd)/xchat-lite"
 else
   XCHAT_ROOT="$HOME/xchat-lite"
   if [ -e "$XCHAT_ROOT" ]; then
@@ -116,9 +114,12 @@ xchat_req_ok() {
 m = re.search(r"(?im)^\s*chatxdk(?:\[[^\]]*\])?\s*(?:===?|>=|~=)\s*([^\s;#]+)", pathlib.Path(sys.argv[1]).read_text())
 print(m.group(1) if m else "")' "$1/requirements.txt")"
 }
+xchat_official() {
+  [ -e "$1/.git" ] && [ "$(git -C "$1" config --get remote.origin.url 2>/dev/null)" = "$XCHAT_REPO" ]
+}
 req_before="$(cat "$XCHAT_ROOT/requirements.txt" 2>/dev/null || true)"
 pull_ok="$fresh"
-if [ "$fresh" -eq 0 ] && [ -e "$XCHAT_ROOT/.git" ] && GIT_TERMINAL_PROMPT=0 git -C "$XCHAT_ROOT" pull -q --ff-only 2>/dev/null; then
+if [ "$fresh" -eq 0 ] && xchat_official "$XCHAT_ROOT" && GIT_TERMINAL_PROMPT=0 git -C "$XCHAT_ROOT" pull -q --ff-only 2>/dev/null; then
   pull_ok=1
 fi
 venv_ver=""
@@ -129,21 +130,15 @@ venv_ok=0; if xchat_ge_070 "$venv_ver"; then venv_ok=1; fi
 repo_ok=0; if xchat_req_ok "$XCHAT_ROOT"; then repo_ok=1; fi
 if [ "$repo_ok" -eq 0 ] || { [ "$venv_ok" -eq 0 ] && [ "$pull_ok" -eq 0 ]; }; then
   refreshed=0
-  if [ -e "$XCHAT_ROOT/.git" ]; then
-    case "$(git -C "$XCHAT_ROOT" remote get-url origin 2>/dev/null || true)" in
-      *xchat-grokbot-helper*)
-        if GIT_TERMINAL_PROMPT=0 git -C "$XCHAT_ROOT" fetch -q origin 2>/dev/null; then
-          def="$(git -C "$XCHAT_ROOT" symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null || true)"
-          if [ -z "$def" ]; then
-            GIT_TERMINAL_PROMPT=0 git -C "$XCHAT_ROOT" remote set-head origin -a >/dev/null 2>&1 || true
-            def="$(git -C "$XCHAT_ROOT" symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)"
-          fi
-          if git -C "$XCHAT_ROOT" checkout -q -f --track -B "${def#origin/}" "$def" 2>/dev/null; then
-            refreshed=1
-          fi
-        fi
-        ;;
-    esac
+  if xchat_official "$XCHAT_ROOT" && GIT_TERMINAL_PROMPT=0 git -C "$XCHAT_ROOT" fetch -q origin 2>/dev/null; then
+    def="$(git -C "$XCHAT_ROOT" symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null || true)"
+    if [ -z "$def" ]; then
+      GIT_TERMINAL_PROMPT=0 git -C "$XCHAT_ROOT" remote set-head origin -a >/dev/null 2>&1 || true
+      def="$(git -C "$XCHAT_ROOT" symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)"
+    fi
+    if git -C "$XCHAT_ROOT" checkout -q -f --track -B "${def#origin/}" "$def" 2>/dev/null; then
+      refreshed=1
+    fi
   fi
   if [ "$refreshed" -eq 0 ]; then
     tmp_root="$(mktemp -d "${TMPDIR:-/tmp}/xchat-lite.XXXXXX")"
