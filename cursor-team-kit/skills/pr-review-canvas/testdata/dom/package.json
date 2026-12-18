@@ -1,0 +1,7 @@
+{
+  "name": "pr-review-canvas-diff-key-tests",
+  "private": true,
+  "dependencies": {
+    "jsdom": "26.1.0"
+  }
+}
