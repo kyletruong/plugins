@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, test } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { checkNewPluginPr, printable } from "../check-new-plugin-pr.mjs";
+
+const CHECK_SCRIPT = fileURLToPath(new URL("../check-new-plugin-pr.mjs", import.meta.url));
+// Same signature the auto-merge allowlist treats as an image. Bytes after it are not a real picture.
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 const repos = [];
 
@@ -208,6 +214,83 @@ test("rejects manifest paths that leave the plugin folder", () => {
   const result = check(cwd);
   assertRejected(result, /"logo" points outside the plugin folder/);
   assertRejected(result, /"mcpServers" points outside the plugin folder/);
+});
+
+function pngBytes(size) {
+  const body = randomBytes(size - PNG_MAGIC.length);
+  return Buffer.concat([PNG_MAGIC, body]);
+}
+
+function blobSize(cwd, spec) {
+  return Number(git(cwd, "cat-file", "-s", spec).trim());
+}
+
+// The workflow checks out main and only fetches the pull request as git objects. Decide eligibility from that
+// state, so a fix that stats the working tree (where the new files are absent) cannot satisfy the test.
+function decideOnMain(cwd) {
+  git(cwd, "checkout", "-q", "main");
+  const result = checkNewPluginPr({ cwd, base: "main", head: "pr" });
+  const output = join(cwd, "github-output.txt");
+  const cli = spawnSync(process.execPath, [CHECK_SCRIPT, "main", "pr"], {
+    cwd,
+    encoding: "utf8",
+    env: { ...process.env, GITHUB_OUTPUT: output },
+  });
+  const recorded = existsSync(output) ? readFileSync(output, "utf8").match(/^eligible=(.*)$/m)?.[1] : undefined;
+  return { result, status: cli.status, eligible: recorded };
+}
+
+test("still auto-merges a new plugin whose largest asset is within the size of marketplace logos", () => {
+  const cwd = setup();
+  const bytes = pngBytes(600 * 1024);
+  write(cwd, "third_party/acme/assets/logo-large.png", bytes);
+  commit(cwd, "change");
+  assert.ok(blobSize(cwd, "pr:third_party/acme/assets/logo-large.png") >= bytes.length);
+  const decision = decideOnMain(cwd);
+  assert.equal(existsSync(join(cwd, "third_party/acme/assets/logo-large.png")), false);
+  assert.deepEqual(decision.result.problems, []);
+  assert.equal(decision.status, 0);
+  assert.equal(decision.eligible, "true");
+});
+
+test("does not auto-merge a new plugin that adds an oversized asset blob", () => {
+  const cwd = setup();
+  const bytes = pngBytes(4 * 1024 * 1024);
+  write(cwd, "third_party/acme/assets/bulk.png", bytes);
+  commit(cwd, "change");
+  const size = blobSize(cwd, "pr:third_party/acme/assets/bulk.png");
+  assert.ok(size >= 4 * 1024 * 1024, `blob stored ${size} bytes`);
+  const decision = decideOnMain(cwd);
+  assert.equal(existsSync(join(cwd, "third_party/acme/assets/bulk.png")), false);
+  assert.ok(
+    decision.result.problems.length > 0,
+    `auto-merge eligible with a ${size}-byte asset blob`,
+  );
+  assert.notEqual(decision.status, 0);
+  assert.notEqual(decision.eligible, "true");
+});
+
+test("does not auto-merge a new plugin that adds a pile of asset blobs", () => {
+  const cwd = setup();
+  const count = 20;
+  const each = 256 * 1024;
+  for (let i = 0; i < count; i++) {
+    write(cwd, `third_party/acme/assets/shot-${i}.png`, pngBytes(each));
+  }
+  commit(cwd, "change");
+  let total = 0;
+  for (let i = 0; i < count; i++) {
+    total += blobSize(cwd, `pr:third_party/acme/assets/shot-${i}.png`);
+  }
+  assert.ok(total >= count * each, `stored ${total} bytes across ${count} assets`);
+  const decision = decideOnMain(cwd);
+  assert.equal(existsSync(join(cwd, "third_party/acme/assets/shot-0.png")), false);
+  assert.ok(
+    decision.result.problems.length > 0,
+    `auto-merge eligible with ${count} asset blobs totaling ${total} bytes`,
+  );
+  assert.notEqual(decision.status, 0);
+  assert.notEqual(decision.eligible, "true");
 });
 
 test("rejects a plugin that main gained after the pull request branched", () => {
