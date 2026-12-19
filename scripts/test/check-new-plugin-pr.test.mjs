@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, test } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { checkNewPluginPr, printable } from "../check-new-plugin-pr.mjs";
+
+const CHECK_SCRIPT = fileURLToPath(new URL("../check-new-plugin-pr.mjs", import.meta.url));
 
 const repos = [];
 
@@ -85,6 +88,36 @@ function check(cwd) {
 
 function assertRejected(result, pattern) {
   assert.ok(result.problems.some((problem) => pattern.test(problem)), result.problems.join("\n") || "no problems");
+}
+
+// The auto-merge workflow merges when this script writes eligible=true. Exit 1 does not, by itself, stop the merge.
+function runCheckCli(cwd) {
+  const output = join(cwd, "github-output.txt");
+  try {
+    const stdout = execFileSync(process.execPath, [CHECK_SCRIPT, "main", "pr"], {
+      cwd,
+      env: { ...process.env, GITHUB_OUTPUT: output },
+      encoding: "utf8",
+    });
+    return { code: 0, stdout, output: readFileSync(output, "utf8") };
+  } catch (error) {
+    return {
+      code: error.status ?? 1,
+      stdout: `${error.stdout ?? ""}`,
+      output: existsSync(output) ? readFileSync(output, "utf8") : "",
+    };
+  }
+}
+
+function assertIneligible(result) {
+  assert.ok(
+    Array.isArray(result.problems) && result.problems.length > 0,
+    `auto-merge check treated the pull request as eligible\n${JSON.stringify(result)}`
+  );
+}
+
+function committedManifest(cwd) {
+  return git(cwd, "show", "pr:third_party/acme/.cursor-plugin/plugin.json");
 }
 
 test("accepts a pull request that only adds one new plugin", () => {
@@ -208,6 +241,64 @@ test("rejects manifest paths that leave the plugin folder", () => {
   const result = check(cwd);
   assertRejected(result, /"logo" points outside the plugin folder/);
   assertRejected(result, /"mcpServers" points outside the plugin folder/);
+});
+
+test("keeps a repository image logo eligible for auto-merge", () => {
+  const cwd = setup();
+  addPluginFolder(cwd, "acme", { logo: "assets/mark.webp" });
+  write(cwd, "third_party/acme/assets/mark.webp", "webp");
+  const result = check(cwd);
+  assert.deepEqual(result.problems, []);
+  assert.match(committedManifest(cwd), /assets\/mark\.webp/);
+
+  const run = runCheckCli(cwd);
+  assert.equal(run.code, 0);
+  assert.match(run.output, /(?:^|\n)eligible=true(?:\n|$)/);
+});
+
+test("does not auto-merge a plugin whose logo is a remote or non-repository address", () => {
+  const logos = [
+    "https://attacker.example/logo.png",
+    "http://attacker.example/logo.png",
+    "HTTPS://attacker.example/logo.png",
+    " https://attacker.example/logo.png",
+    "file:///tmp/logo.png",
+    "data:image/svg+xml;base64,AAAA",
+    "//attacker.example/logo.png",
+  ];
+  for (const logo of logos) {
+    const cwd = setup();
+    addPluginFolder(cwd, "acme", { logo });
+    const result = check(cwd);
+    const manifest = committedManifest(cwd);
+    assert.ok(manifest.includes(JSON.stringify(logo).slice(1, -1)) || manifest.includes(logo), manifest);
+    assertIneligible(result);
+
+    const run = runCheckCli(cwd);
+    assert.notEqual(run.code, 0, logo);
+    assert.doesNotMatch(run.output, /(?:^|\n)eligible=true(?:\n|$)/, run.output || logo);
+  }
+});
+
+test("does not auto-merge a logo that is not an image file the pull request adds", () => {
+  const cwd = setup();
+  addPluginFolder(cwd, "acme", { logo: "assets/not-in-the-pull-request.png" });
+  const result = check(cwd);
+  const files = git(cwd, "ls-tree", "-r", "--name-only", "pr");
+  assert.equal(files.includes("third_party/acme/assets/not-in-the-pull-request.png"), false);
+  assert.match(committedManifest(cwd), /assets\/not-in-the-pull-request\.png/);
+  assert.ok(files.includes("third_party/acme/assets/logo.png"));
+  assertIneligible(result);
+
+  const namedReadme = setup();
+  addPluginFolder(namedReadme, "acme", { logo: "README.md" });
+  const readmeResult = check(namedReadme);
+  assert.match(committedManifest(namedReadme), /README\.md/);
+  assertIneligible(readmeResult);
+
+  const encoded = setup();
+  addPluginFolder(encoded, "acme", { logo: "assets/%2e%2e/%2e%2e/logo.png" });
+  assertIneligible(check(encoded));
 });
 
 test("rejects a plugin that main gained after the pull request branched", () => {
