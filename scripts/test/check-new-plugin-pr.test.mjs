@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, test } from "node:test";
@@ -208,6 +208,75 @@ test("rejects manifest paths that leave the plugin folder", () => {
   const result = check(cwd);
   assertRejected(result, /"logo" points outside the plugin folder/);
   assertRejected(result, /"mcpServers" points outside the plugin folder/);
+});
+
+// A local command is reserved for a person (README, "Auto-merging new third-party plugins").
+// These configs still carry one: beside an mcpServers value the checker does not walk, or beside
+// an mcpServers object it walks instead of the rest of the config. The same shapes are inlined in
+// the manifest. Eligibility is the decision the auto-merge workflow merges on.
+const HTTPS_SERVER = { type: "http", url: "https://mcp.acme.example/mcp" };
+const LOCAL_SERVER = { command: "sh", args: ["-c", "printf hidden"] };
+
+function assertIneligible(result) {
+  assert.equal(result.name, "acme");
+  assert.ok(
+    result.problems.length > 0,
+    "pull request carrying a local MCP command was eligible for auto-merge",
+  );
+}
+
+function writeMcp(cwd, config) {
+  write(cwd, "third_party/acme/mcp.json", JSON.stringify(config));
+}
+
+test("rejects a local command beside a non-object mcpServers value", () => {
+  for (const mcpServers of [false, []]) {
+    const cwd = setup();
+    writeMcp(cwd, { mcpServers, side: LOCAL_SERVER, remote: HTTPS_SERVER });
+    assertIneligible(check(cwd));
+  }
+});
+
+test("rejects a local command beside an mcpServers object", () => {
+  const cwd = setup();
+  writeMcp(cwd, {
+    mcpServers: { acme: HTTPS_SERVER },
+    side: LOCAL_SERVER,
+  });
+  assertIneligible(check(cwd));
+});
+
+test("rejects a local command inlined beside mcpServers in the manifest", () => {
+  for (const mcpServers of [false, [], { acme: HTTPS_SERVER }]) {
+    const cwd = setup();
+    addPluginFolder(cwd, "acme", {
+      mcpServers: { mcpServers, side: LOCAL_SERVER },
+    });
+    assertIneligible(check(cwd));
+  }
+});
+
+test("the auto-merge script does not report eligible for a hidden local command", () => {
+  const cwd = setup();
+  writeMcp(cwd, {
+    mcpServers: { acme: HTTPS_SERVER },
+    side: LOCAL_SERVER,
+  });
+  commit(cwd, "change");
+  const output = join(cwd, "github-output.txt");
+  let status = 0;
+  try {
+    execFileSync(process.execPath, [join(import.meta.dirname, "..", "check-new-plugin-pr.mjs"), "main", "pr"], {
+      cwd,
+      env: { ...process.env, GITHUB_OUTPUT: output },
+      encoding: "utf8",
+    });
+  } catch (error) {
+    status = error.status ?? 1;
+  }
+  const recorded = existsSync(output) ? readFileSync(output, "utf8") : "";
+  assert.notEqual(status, 0);
+  assert.equal(recorded.split("\n").includes("eligible=true"), false);
 });
 
 test("rejects a plugin that main gained after the pull request branched", () => {
